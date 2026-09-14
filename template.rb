@@ -9,13 +9,34 @@
 #   mkdir -p ~/.config/rails
 #   curl -o ~/.config/rails/railsrc https://raw.githubusercontent.com/kaochenlong/rails-template8/main/railsrc
 #
-# 內容：PostgreSQL / Vite + Tailwind v4 / Turbo + Alpine.js（無 Stimulus）/
-#       RSpec + FactoryBot + Faker / pages#home 首頁 / ViewComponent（sidecar）/
-#       pagy / annotaterb / rubocop-rspec / tw locale + Taipei timezone
+# 內容：PostgreSQL / Vite + Tailwind v4 / Turbo（morph 換頁）+ Alpine.js（無 Stimulus）/
+#       RSpec + FactoryBot + Faker + parallel_tests + Bullet / pages#home 首頁 /
+#       ViewComponent（三檔同層、ApplicationComponent）/ pagy / annotaterb / rubocop-rspec /
+#       pre-commit + bin/ci / letter_opener / Dockerfile 內建 Node build stage /
+#       AGENTS.md + CLAUDE.md / tw locale + Taipei timezone
 
 # ----------------------------------------------------------------------------
 # 前置檢查
 # ----------------------------------------------------------------------------
+# 錨點式修改用 insert_into_file! / gsub_file!：Rails 改版後找不到插入位置就停下來，
+# 不產出缺一段設定的應用程式。insert_into_file! 從 Thor 1.5 才有
+unless respond_to?(:insert_into_file!)
+  abort "template 前置檢查失敗：需要 Thor 1.5 以上（目前是 #{Gem.loaded_specs["thor"]&.version || "未知版本"}），請先執行 gem update thor"
+end
+
+# 前端全部走 yarn，Dockerfile 的 NODE_VERSION 也取自本機 node：缺工具就在這裡停，
+# 不要等到 after_bundle 的 yarn add 才失敗
+{
+  "node" => "請先安裝 Node（例如 mise use -g node@lts）",
+  "yarn" => "請先安裝 Yarn 1（npm install -g yarn）"
+}.each do |tool, hint|
+  found = ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).any? do |dir|
+    path = File.join(dir, tool)
+    File.file?(path) && File.executable?(path)
+  end
+  abort "template 前置檢查失敗：找不到 #{tool}，#{hint}" unless found
+end
+
 if Gem::Version.new(Rails::VERSION::STRING) < Gem::Version.new("8.1")
   say "這份 template 以 Rails 8.1 為基準，目前是 #{Rails::VERSION::STRING}，部分步驟可能不適用", :yellow
 end
@@ -39,16 +60,28 @@ gem "turbo-rails" if options[:skip_hotwire]
 gem "view_component"
 gem "pagy", "~> 43.5"
 gem "rails-i18n"
+gem "json", "< 3", comment: <<~COMMENT.chomp
+  Rails 8.1.3.1 的 ActiveSupport::JSON.decode 以位置參數把選項傳給 JSON.parse，json 3.0 起只收 keyword，
+  解密 session cookie 時丟出 ArgumentError，帶 cookie 的請求一律回 500。
+  Rails 發布支援 json 3 的版本後拿掉這行；拿掉前先確認帶 session cookie 的請求回 200
+COMMENT
 
 gem_group :development, :test do
   gem "rspec-rails"
   gem "factory_bot_rails"
   gem "faker"
   gem "rubocop-rspec", require: false
+  gem "bullet"
 end
 
 gem_group :development do
   gem "annotaterb"
+  gem "letter_opener"
+end
+
+# lib/tasks/parallel_tests.rake 依賴 gem 的 parallel:create / parallel:load_schema 這些 task 名稱，鎖大版本
+gem_group :test do
+  gem "parallel_tests", "~> 4.10"
 end
 
 # ----------------------------------------------------------------------------
@@ -68,8 +101,14 @@ environment <<~RUBY
     g.fixture_replacement :factory_bot, dir: "spec/factories"
   end
 
-  config.view_component.generate.sidecar = true
   config.view_component.previews.paths << Rails.root.join("spec/components/previews").to_s
+RUBY
+
+# ViewComponent：不開 generate.sidecar，generator 產出的 .rb、.html.erb（加 --locale 時還有 .yml）放同一層。
+# ApplicationComponent 存在時 generator 會讓新元件繼承它，之後要加共用方法不必回頭改每個元件
+create_file "app/components/application_component.rb", <<~RUBY
+  class ApplicationComponent < ViewComponent::Base
+  end
 RUBY
 
 # production.rb 預設的 fallbacks = true 會蓋掉上面的設定，改成一致的 fallback 鏈
@@ -77,22 +116,84 @@ gsub_file "config/environments/production.rb",
   "config.i18n.fallbacks = true",
   %(config.i18n.fallbacks = [:"zh-TW", :en])
 
+# development 與 test 缺翻譯直接 raise（Rails 產生時是註解掉的）：自訂了 tw locale，缺的 key 要當場看得到
+%w[development test].each do |env|
+  gsub_file! "config/environments/#{env}.rb",
+    "# config.i18n.raise_on_missing_translations = true",
+    "config.i18n.raise_on_missing_translations = true"
+end
+
+# 本機寄的信在瀏覽器開一個分頁（也存在 tmp/letter_opener/）。Rails 預設走 SMTP，
+# 又設了 raise_delivery_errors = false，本機寄信失敗時什麼訊息都沒有
+insert_into_file! "config/environments/development.rb",
+  "  config.action_mailer.delivery_method = :letter_opener\n",
+  after: "  config.action_mailer.raise_delivery_errors = false\n"
+
+# Rails 預設把出錯的欄位包進 <div class="field_with_errors">，那層 div 會打亂 Tailwind 的 flex／grid 排版。
+# 欄位原樣輸出，錯誤怎麼呈現交給應用程式自己的元件
+create_file "config/initializers/form_errors.rb", <<~RUBY
+  ActiveSupport.on_load(:action_view) do
+    self.field_error_proc = ->(html_tag, _instance) { html_tag }
+  end
+RUBY
+
+# bin/rails stats 預設不看 app/components 與 app/frontend：元件不算程式碼、component spec 卻算測試，
+# Code to Test Ratio 會失真。stats 指令會先載入 Rails::CodeStatistics 再啟動 app，平常開機時不存在
+create_file "config/initializers/code_statistics.rb", <<~RUBY
+  if defined?(Rails::CodeStatistics)
+    Rails::CodeStatistics.register_directory("Components", "app/components")
+    Rails::CodeStatistics.register_directory("JavaScript", "app/frontend")
+  end
+RUBY
+
+# ----------------------------------------------------------------------------
+# Bullet：N+1 在 test 讓測試失敗，在 development 只記錄
+# ----------------------------------------------------------------------------
+insert_into_file! "config/environments/test.rb", <<~RUBY.indent(2), before: /^end\n\z/
+
+  # N+1 讓 request 與 system spec 直接失敗：沒有雲端 CI，測試是唯一擋得住的地方。
+  # Bullet.raise 是全域開關，不能只套在 N+1 上，誤報多的兩種偵測只能整個關掉
+  config.after_initialize do
+    Bullet.enable = true
+    Bullet.raise = true
+    Bullet.unused_eager_loading_enable = false
+    Bullet.counter_cache_enable = false
+  end
+RUBY
+
+insert_into_file! "config/environments/development.rb", <<~RUBY.indent(2), before: /^end\n\z/
+
+  # N+1 只記錄不擋請求（log/bullet.log 與 Rails log）。
+  # 不開 add_footer：它塞進 HTML 尾端的內容會跟 Turbo Stream 回應衝突
+  config.after_initialize do
+    Bullet.enable = true
+    Bullet.bullet_logger = true
+    Bullet.rails_logger = true
+  end
+RUBY
+
 # ----------------------------------------------------------------------------
 # database.yml：本機 PG 走 TCP（Docker），ENV 可覆寫
 # ----------------------------------------------------------------------------
 if options[:database] == "postgresql"
   db_overrides = <<-YAML
   host: <%= ENV.fetch("DB_HOST", "localhost") %>
+  port: <%= ENV.fetch("DB_PORT", 5432) %>
   username: <%= ENV.fetch("DB_USERNAME", "postgres") %>
   password: <%= ENV.fetch("DB_PASSWORD", "postgres") %>
   YAML
 
   # force: true — Thor 會因 development 段已插入相同內容而跳過 test 段的插入
-  insert_into_file "config/database.yml", db_overrides,
+  insert_into_file! "config/database.yml", db_overrides,
     after: /^development:\n  <<: \*default\n  database: #{app_name}_development\n/, force: true
 
-  insert_into_file "config/database.yml", db_overrides,
+  insert_into_file! "config/database.yml", db_overrides,
     after: /^test:\n  <<: \*default\n  database: #{app_name}_test\n/, force: true
+
+  # 必須在上面插入連線覆寫之後：那一步的錨點是改名前的 database 行
+  gsub_file! "config/database.yml",
+    /^(test:\n  <<: \*default\n)(  database: #{app_name}_test)\n/,
+    "\\1  # parallel_tests 的每個 worker 各用一個資料庫：第一個沿用 #{app_name}_test，其餘接上 2、3⋯\n\\2<%= ENV[\"TEST_ENV_NUMBER\"] %>\n"
 end
 
 # ----------------------------------------------------------------------------
@@ -128,10 +229,147 @@ append_to_file ".rubocop.yml", <<~YAML
 YAML
 
 # ----------------------------------------------------------------------------
+# pre-commit：沒有雲端 CI，commit 時先擋一輪 lint 與安全掃描（bin/setup 會裝 hooks）
+# ----------------------------------------------------------------------------
+create_file ".pre-commit-config.yaml", <<~YAML
+  repos:
+    - repo: https://github.com/pre-commit/pre-commit-hooks
+      rev: v5.0.0
+      hooks:
+        - id: trailing-whitespace
+        - id: check-yaml
+        - id: check-added-large-files
+
+    - repo: local
+      hooks:
+        - id: rubocop
+          name: RuboCop
+          entry: bin/rubocop
+          language: system
+          files: \\.rb$
+          # --force-exclusion：pre-commit 明確傳檔名時，RuboCop 才會尊重 .rubocop.yml 的 Exclude（例如 db/schema.rb）
+          args: [--autocorrect, --force-exclusion]
+
+        - id: rubocop-check
+          name: RuboCop Check
+          entry: bin/rubocop
+          language: system
+          files: \\.rb$
+          args: [--force-exclusion]
+
+        - id: brakeman
+          name: Brakeman Security Scan
+          entry: bin/brakeman
+          language: system
+          files: \\.rb$
+          args: [--no-pager, --quiet]
+          pass_filenames: false
+
+        - id: bundler-audit
+          name: Bundler Audit (CVE Check)
+          entry: bin/bundler-audit check --update
+          language: system
+          files: Gemfile\\.lock$
+          pass_filenames: false
+YAML
+
+# ----------------------------------------------------------------------------
 # CI：不用（railsrc 已帶 --skip-ci；這裡防護手動執行沒帶 flag 的情況——
-# 原生 ci.yml 跑 minitest，test/ 已移除必紅，留著只會誤導）
+# 原生 ci.yml 跑 minitest，test/ 已移除後一個測試都沒跑也會回報成功，留著只會誤導）
 # ----------------------------------------------------------------------------
 remove_file ".github/workflows/ci.yml"
+
+# --skip-ci 不會略過 bin/ci 與 config/ci.rb，而 Rails 產生的版本跑的是 bin/rails test：
+# test/ 已移除，minitest 沒有任何測試時直接回報成功，等於假綠燈。改成完整跑一輪 RSpec
+create_file "config/ci.rb", <<~RUBY, force: true
+  # Run using bin/ci
+  #
+  # 本機的完整檢查：commit 時的快速檢查交給 pre-commit，這裡跑全部的 lint、安全掃描與測試
+
+  CI.run do
+    step "Setup", "bin/setup --skip-server"
+
+    step "Style: Ruby", "bin/rubocop"
+
+    step "Security: Gem audit", "bin/bundler-audit"
+    step "Security: Brakeman code analysis", "bin/brakeman --quiet --no-pager --exit-on-warn --exit-on-error"
+
+    step "Tests: RSpec", "bin/rails parallel:spec"
+    step "Tests: Seeds", "env RAILS_ENV=test bin/rails db:seed:replant"
+  end
+RUBY
+
+# ----------------------------------------------------------------------------
+# Dockerfile：--skip-javascript 產生的版本沒有 Node，assets:precompile 觸發的
+# yarn build 會失敗。build stage 從 node 官方映像檔取得 Node，編譯完就丟掉
+# ----------------------------------------------------------------------------
+node_version = IO.popen(["node", "--version"], &:read).strip.delete_prefix("v")
+unless node_version.match?(/\A\d+\.\d+\.\d+\z/)
+  abort "template 前置檢查失敗：無法解析 node --version 的輸出（#{node_version}）"
+end
+
+insert_into_file! "Dockerfile", "ARG NODE_VERSION=#{node_version}\n", after: /^ARG RUBY_VERSION=.*\n/
+
+insert_into_file! "Dockerfile", <<~DOCKERFILE, before: "# Throw-away build stage to reduce size of final image\n"
+  # Node 只在 build stage 用來編譯 Vite 資產，最終映像檔不含 Node
+  FROM docker.io/library/node:${NODE_VERSION}-slim AS node
+
+DOCKERFILE
+
+insert_into_file! "Dockerfile", <<~DOCKERFILE, after: "FROM base AS build\n"
+
+  # node 映像檔的 yarn 放在 /opt/yarn-v*，/usr/local/bin/yarn 是指向它的 symlink
+  COPY --from=node /usr/local /usr/local
+  COPY --from=node /opt /opt
+DOCKERFILE
+
+insert_into_file! "Dockerfile", <<~DOCKERFILE, after: "bundle exec bootsnap precompile -j 1 --gemfile\n"
+
+  # 前端套件獨立一層：只有 package.json 或 yarn.lock 變動時才重裝
+  COPY package.json yarn.lock ./
+  RUN yarn install --frozen-lockfile
+DOCKERFILE
+
+insert_into_file! "Dockerfile", "RUN rm -rf node_modules\n",
+  after: "RUN SECRET_KEY_BASE_DUMMY=1 ./bin/rails assets:precompile\n"
+
+# ----------------------------------------------------------------------------
+# 給 AI 開發工具讀的專案說明：AGENTS.md 是唯一來源，CLAUDE.md 只匯入它
+# （Claude Code 只讀 CLAUDE.md，官方建議用 @AGENTS.md 匯入，兩種工具才讀到同一份）
+# ----------------------------------------------------------------------------
+create_file "AGENTS.md", <<~MARKDOWN
+  # #{app_name}
+
+  ## 技術棧
+
+  - Rails 8.1、PostgreSQL
+  - 前端：Vite + Tailwind CSS v4、Turbo + Alpine.js（沒有 Stimulus）
+  - View：ViewComponent；分頁：pagy
+  - 測試：RSpec + FactoryBot（沒有 minitest）
+
+  ## 常用指令
+
+  - `bin/setup`：安裝 gem 與前端套件、安裝 git hooks（pre-commit）、準備開發與測試資料庫（含平行測試用的資料庫）
+  - `bin/dev`：啟動 Rails server 與 Vite dev server
+  - `bundle exec rspec <spec path[:line]>`：用單一 process 跑指定的 spec
+  - `bin/rails parallel:spec`：平行跑整套測試
+  - `bin/ci`：完整檢查（RuboCop、bundler-audit、Brakeman、平行 RSpec、seeds）
+  - `bin/rubocop`：style 檢查；`bin/brakeman`：安全掃描
+
+  ## 慣例
+
+  - spec 要自己標 `type:`（例如 `type: :request`）：`spec/rails_helper.rb` 沒有開 `infer_spec_type_from_file_location!`，放在哪個目錄都不會自動推斷
+  - system spec 預設用 rack_test；標了 `:js`（等同 `js: true`）才開 headless Chrome
+  - ViewComponent 的 `.rb`、`.html.erb` 與選用的 `.yml` 放在同一層，用 `bin/rails g view_component:component` 產生就是這個結構；元件自己用的文案，用 `--locale` 產生同層的 `.yml`
+  - 交付前，對這次新增或修改的檔案跑 `bin/rubocop <檔案…>`
+  - `RSpec/ExampleLength` 上限 5 行（rubocop-rspec 的預設值）
+  - pre-commit 只檢查這次要 commit 的檔案；RuboCop 自動修正改到檔案時，該次 commit 會失敗，重新 `git add` 再 commit 即可
+  - model 的 schema 註解由 annotaterb 維護，跑完 migration 會自動更新
+  - test 環境的 Bullet 發現 N+1 查詢會讓 request spec 與 system spec 失敗；development 只寫進 `log/bullet.log`
+  - Gemfile 暫時限制 `json` 小於 3：Rails 8.1.3.1 與 json 3 不相容，原因與移除條件寫在 Gemfile 的註解
+MARKDOWN
+
+create_file "CLAUDE.md", "@AGENTS.md\n"
 
 # ----------------------------------------------------------------------------
 # after_bundle：esbuild / tailwind / solid 內建安裝跑完後才執行
@@ -182,7 +420,9 @@ after_bundle do
         rollupOptions: { input: "app/frontend/entrypoints/application.js" },
       },
       server: {
-        cors: { origin: "http://localhost:3000" },
+        // localhost 與 127.0.0.1 都要放行：只放一個的話，用另一個網址開發時 module script
+        // 會被 CORS 擋掉，Alpine 沒啟動，看起來像功能壞了而不是資產沒載到
+        cors: { origin: ["http://localhost:3000", "http://127.0.0.1:3000"] },
         origin: "http://localhost:5173",
       },
     })
@@ -207,6 +447,9 @@ after_bundle do
     @source "../../views";
     @source "../../components";
     @source "../../frontend";
+
+    /* Alpine 接手前先藏住 x-cloak 的元素（Alpine 官方寫法）。不放進 @layer：一般的 Tailwind utilities 蓋不過它 */
+    [x-cloak] { display: none !important; }
 
     /* pages#home 可愛火車主題：字體 / 色 / 動畫（給 home 的 Tailwind utilities）*/
     @theme {
@@ -251,12 +494,20 @@ after_bundle do
       DEV_SERVER = "http://localhost:5173".freeze
       BASE       = "/vite".freeze # 要跟 vite.config.ts 的 base 一致
       ENTRYPOINT = "app/frontend/entrypoints/application.js".freeze
+      STYLESHEET = "app/frontend/stylesheets/application.css".freeze
       MANIFEST   = "public/vite/.vite/manifest.json".freeze
+
+      # 部署後資產網址一變，Turbo 看到追蹤的標籤不同就整頁重載；
+      # 少了它，新版 entry 會被併進舊的 <head>，Turbo 與 Alpine 各跑兩份
+      TRACKED = { data: { turbo_track: "reload" } }.freeze
 
       # layout <head> 呼叫：<%= vite_assets %>
       def vite_assets(entry = ENTRYPOINT)
         if Rails.env.development?
           safe_join([
+            # CSS 由 entry import 注入要等 module script 跑完，第一次繪製會沒有樣式；
+            # 先放一條 <link>，dev server 看到 Accept: text/css 會直接回 CSS
+            stylesheet_link("\#{DEV_SERVER}\#{BASE}/\#{STYLESHEET}"),
             module_script("\#{DEV_SERVER}\#{BASE}/@vite/client"),
             module_script("\#{DEV_SERVER}\#{BASE}/\#{entry}"),
           ])
@@ -272,7 +523,7 @@ after_bundle do
       def vite_css_tags(entry, seen = Set.new)
         return [] unless seen.add?(entry)
         chunk = vite_manifest[entry] or return []
-        tags = Array(chunk["css"]).map { |f| tag.link(rel: "stylesheet", href: "\#{BASE}/\#{f}") }
+        tags = Array(chunk["css"]).map { |f| stylesheet_link("\#{BASE}/\#{f}") }
         Array(chunk["imports"]).each { |imp| tags.concat(vite_css_tags(imp, seen)) }
         tags
       end
@@ -282,15 +533,26 @@ after_bundle do
       end
 
       def module_script(src)
-        tag.script(type: "module", src: src)
+        tag.script(type: "module", src: src, **TRACKED)
+      end
+
+      def stylesheet_link(href)
+        tag.link(rel: "stylesheet", href: href, **TRACKED)
       end
     end
   RUBY
 
   # layout：把預設的 stylesheet_link_tag 換成自寫的 vite_assets
-  gsub_file "app/views/layouts/application.html.erb",
+  gsub_file! "app/views/layouts/application.html.erb",
     /<%=\s*stylesheet_link_tag :app[^%]*%>/,
     "<%= vite_assets %>"
+
+  # 表單送出後導回同一個網址時，Turbo 8 預設整片換掉 <body>、捲動回到頂端；改成 morph 只更新有變的部分
+  insert_into_file! "app/views/layouts/application.html.erb", <<~ERB.indent(4), before: "    <%= yield :head %>\n"
+    <meta name="turbo-refresh-method" content="morph">
+    <meta name="turbo-refresh-scroll" content="preserve">
+
+  ERB
 
   # rails new 生的 bin/dev 是給 importmap/jsbundling 的；換成 foreman + Procfile.dev（force 免互動詢問）
   create_file "bin/dev", <<~SH, force: true
@@ -342,6 +604,10 @@ after_bundle do
   create_file "spec/support/vite.rb", <<~RUBY
     RSpec.configure do |config|
       config.before(:suite) do
+        # 平行 worker 同時 build 會互相覆寫 public/vite/，那一次由 bin/rails parallel:spec 在啟動 worker 前做掉。
+        # 第一個 worker 的 TEST_ENV_NUMBER 是空字串，所以問的是有沒有這個變數，不是它有沒有值
+        next if ENV.key?("TEST_ENV_NUMBER")
+
         manifest = Rails.root.join("public/vite/.vite/manifest.json")
         running_system = RSpec.configuration.files_to_run.any? { |f| f.include?("/system/") }
         system("yarn build", exception: true) if running_system || !manifest.exist?
@@ -355,8 +621,12 @@ after_bundle do
         driven_by :rack_test
       end
 
-      config.before(:each, type: :system, js: true) do
+      config.before(:each, :js, type: :system) do
         driven_by :selenium_chrome_headless
+
+        # driven_by 沒有指定尺寸，前一個 example 留下的視窗大小會被沿用。
+        # 視窗太小時點擊落在視窗外，症狀是按了沒反應，截圖卻看起來正常
+        page.driver.browser.manage.window.resize_to(1400, 1400)
       end
     end
   RUBY
@@ -370,10 +640,76 @@ after_bundle do
       config.include ViewComponent::TestHelpers, type: :component
       config.include ViewComponent::SystemTestHelpers, type: :component
       config.include Capybara::RSpecMatchers, type: :component
+      config.include Rails.application.routes.url_helpers, type: :component
+    end
+  RUBY
+
+  # request spec 用 expect(Capybara.string(response.body)).to have_css(...) 斷言 HTML
+  create_file "spec/support/capybara_matchers.rb", <<~RUBY
+    # 自己 require 一次：support 檔按檔名排序載入，capybara_matchers.rb 排在 view_component.rb 前面
+    require "capybara/rspec"
+
+    RSpec.configure do |config|
+      config.include Capybara::RSpecMatchers, type: :request
     end
   RUBY
 
   create_file "spec/components/previews/.keep", ""
+
+  # -- 平行測試（parallel_tests）-------------------------------------------------
+  # parallel_rspec 用 -O 讀這個檔，語意是取代 .rspec 而不是疊加，所以 --require spec_helper 要再寫一次。
+  # RuntimeLogger 記錄各檔耗時，第二次起 gem 會自動改用耗時分組
+  create_file ".rspec_parallel", <<~TXT
+    --require spec_helper
+    --format progress
+    --format ParallelTests::RSpec::RuntimeLogger
+    --out tmp/parallel_runtime_rspec.log
+  TXT
+
+  create_file "lib/tasks/parallel_tests.rake", <<~RUBY
+    # parallel_tests 在 test group，rake 卻跑在 development：Bundler.require 不會 require 它，
+    # gem 的 task 也就不會自動載入，所以這裡自己 require。
+    # bundle 排除 test group 的環境（例如部署時的 BUNDLE_WITHOUT）直接略過整個檔案，
+    # 否則 docker-entrypoint 的 bin/rails db:prepare 會跟著載入失敗
+    begin
+      require "parallel"
+      require "parallel_tests/tasks"
+    rescue LoadError
+      return
+    end
+
+    # 每個 worker 各開一份 Rails，跑 system spec 時還各開一個 headless Chrome，所以上限 8。要調就改這裡
+    worker_count = [ Parallel.processor_count, 8 ].min.to_s
+
+    # rake 的同名 task 會疊加 action 而不是覆寫：不先清掉，gem 的版本跑完這裡的會再跑一次
+    Rake::Task["parallel:setup"].clear
+    Rake::Task["parallel:spec"].clear
+
+    namespace :parallel do
+      desc "建立每個 worker 的測試資料庫並載入 schema"
+      task :setup do
+        Rake::Task["parallel:create"].invoke(worker_count)
+        # 用 load_schema 不用 gem 的 prepare：prepare 會先從 development 資料庫 dump 回 db/schema.rb。
+        # 還沒有任何 migration 的專案沒有 db/schema.rb，空資料庫就是正確狀態，不載入
+        if Rails.root.join("db/schema.rb").exist?
+          Rake::Task["parallel:load_schema"].invoke(worker_count)
+        end
+      end
+
+      desc "drop 每個 worker 的測試資料庫後重新建立"
+      task :reset do
+        Rake::Task["parallel:drop"].invoke(worker_count)
+        Rake::Task["parallel:setup"].invoke
+      end
+
+      desc "平行執行整套測試"
+      task :spec do
+        # worker 各自 build 會互相覆寫 public/vite/，在啟動 worker 之前做一次（worker 那一側見 spec/support/vite.rb）
+        sh "yarn build"
+        sh "bundle exec parallel_rspec spec -n \#{worker_count}"
+      end
+    end
+  RUBY
 
   # -- pages#home：root 首頁（取代 rails new 預設的 welcome 畫面）--------------
   create_file "app/controllers/pages_controller.rb", <<~RUBY
@@ -540,16 +876,42 @@ after_bundle do
   # -- 清掉 minitest 殘留 -------------------------------------------------------
   remove_dir "test"
 
+  # -- bin/setup：前端套件、git hooks、平行測試資料庫 ------------------------------
+  # --skip-javascript 讓 Rails 產生的 bin/setup 沒有 yarn install，clone 下來跑完 bin/setup 仍然起不了 bin/dev
+  insert_into_file! "bin/setup", <<~RUBY.indent(2), after: %(system("bundle check") || system!("bundle install")\n)
+
+    system! "yarn install"
+
+    puts "\\n== Installing git hooks =="
+    pre_commit_available = system("command -v pre-commit > /dev/null 2>&1")
+    if pre_commit_available && File.exist?(".git")
+      system! "pre-commit install"
+    elsif pre_commit_available
+      # pre-commit 讀的是 git 根目錄的 .pre-commit-config.yaml：專案不在 repo 根目錄時，裝了也用不到這一份設定
+      puts "Not at the root of a git repository, skipping git hooks"
+    else
+      puts "pre-commit not found, skipping git hooks (install it with: brew install pre-commit)"
+    end
+  RUBY
+
+  insert_into_file! "bin/setup", <<~RUBY.indent(2), after: %(system! "bin/rails db:reset" if ARGV.include?("--reset")\n)
+    system! "bin/rails parallel:setup"
+  RUBY
+
   # -- 資料庫與收尾 -------------------------------------------------------------
-  rails_command "db:prepare"
+  # 跑 clone 下來的人會跑的同一支 bin/setup：前端套件、git hooks、資料庫、平行測試資料庫
+  unless run("bin/setup --skip-server", abort_on_failure: false)
+    say "bin/setup 沒有跑完（例如 PostgreSQL 沒有啟動），排除原因後在專案目錄重跑 bin/setup", :red
+  end
 
   run "bin/rubocop -a", abort_on_failure: false
 
   say ""
   say "完成！接下來：", :green
   say "  cd #{app_name}"
-  say "  bin/dev                            # 啟動開發環境（rails server + vite dev server，含 HMR）"
-  say "  bin/rails db:test:prepare spec     # 跑測試（含 vite build）"
-  say "  git add . && git commit            # git 自己來"
+  say "  bin/dev                   # 啟動開發環境（rails server + vite dev server，含 HMR）"
+  say "  bin/rails parallel:spec   # 平行跑整套測試（先 build 一次 vite）"
+  say "  bin/ci                    # 完整檢查：RuboCop、bundler-audit、Brakeman、平行 RSpec、seeds"
+  say "  git add . && git commit   # git 自己來（有裝 pre-commit 的話，hooks 已由 bin/setup 裝好）"
 end
 
