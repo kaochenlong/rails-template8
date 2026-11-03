@@ -9,10 +9,10 @@
 #   mkdir -p ~/.config/rails
 #   curl -o ~/.config/rails/railsrc https://raw.githubusercontent.com/kaochenlong/rails-template8/main/railsrc
 #
-# 內容：PostgreSQL / Vite + Tailwind v4 / Turbo（morph 換頁）+ Alpine.js（無 Stimulus）/
+# 內容：PostgreSQL / pnpm + Vite + Tailwind v4 / Turbo（morph 換頁）+ Alpine.js（無 Stimulus）/
 #       RSpec + FactoryBot + Faker + parallel_tests + Bullet / pages#home 首頁 /
 #       ViewComponent（三檔同層、ApplicationComponent）/ pagy / annotaterb / rubocop-rspec /
-#       pre-commit + bin/ci / letter_opener / Dockerfile 內建 Node build stage /
+#       pre-commit + bin/ci（含 bundler-audit 與 pnpm audit）/ letter_opener / Dockerfile 內建 Node build stage /
 #       AGENTS.md + CLAUDE.md / tw locale + Taipei timezone
 
 # ----------------------------------------------------------------------------
@@ -24,17 +24,27 @@ unless respond_to?(:insert_into_file!)
   abort "template 前置檢查失敗：需要 Thor 1.5 以上（目前是 #{Gem.loaded_specs["thor"]&.version || "未知版本"}），請先執行 gem update thor"
 end
 
-# 前端全部走 yarn，Dockerfile 的 NODE_VERSION 也取自本機 node：缺工具就在這裡停，
-# 不要等到 after_bundle 的 yarn add 才失敗
+# 前端全部走 pnpm，Dockerfile 的 NODE_VERSION 與 PNPM_VERSION 也取自本機：缺工具就在這裡停，
+# 不要等到 after_bundle 的 pnpm add 才失敗
 {
   "node" => "請先安裝 Node（例如 mise use -g node@lts）",
-  "yarn" => "請先安裝 Yarn 1（npm install -g yarn）"
+  "pnpm" => "請先安裝 pnpm（例如 mise use -g pnpm@latest）"
 }.each do |tool, hint|
   found = ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).any? do |dir|
     path = File.join(dir, tool)
     File.file?(path) && File.executable?(path)
   end
   abort "template 前置檢查失敗：找不到 #{tool}，#{hint}" unless found
+end
+
+# pnpm-workspace.yaml 的寫法（放行 install script 用 allowBuilds）與供應鏈安全預設都以 pnpm 11 為準，
+# 本機的 pnpm 版本也會寫進 Dockerfile
+pnpm_version = IO.popen(["pnpm", "--version"], &:read).strip
+unless $?.success? && pnpm_version.match?(/\A\d+\.\d+\.\d+\z/)
+  abort "template 前置檢查失敗：無法取得 pnpm 版本（pnpm --version 的輸出：#{pnpm_version.inspect}）"
+end
+if Gem::Version.new(pnpm_version) < Gem::Version.new("11")
+  abort "template 前置檢查失敗：需要 pnpm 11 以上（目前是 #{pnpm_version}），請先升級（例如 pnpm self-update）"
 end
 
 if Gem::Version.new(Rails::VERSION::STRING) < Gem::Version.new("8.1")
@@ -57,14 +67,12 @@ end
 # Gemfile
 # ----------------------------------------------------------------------------
 gem "turbo-rails" if options[:skip_hotwire]
-gem "view_component"
-gem "pagy", "~> 43.5"
+# 有鎖版本的 gem 都依賴特定大版本的 API，下限取驗證過的版本，同時避開已知漏洞。
+# view_component：config.view_component.previews.paths 是 4.0 起的寫法；4.12.0 以前有 around_render 的 HTML-safety bypass（GHSA-97jw-64cj-jc58）
+gem "view_component", "~> 4.21"
+# pagy：Pagy::OPTIONS、Pagy::Method 是 43.x 的 API；43.5.6 以前 locale 選項沒驗證就拿來組檔案路徑（GHSA-2xmw-f8j8-wfxc）
+gem "pagy", "~> 43.8"
 gem "rails-i18n"
-gem "json", "< 3", comment: <<~COMMENT.chomp
-  Rails 8.1.3.1 的 ActiveSupport::JSON.decode 以位置參數把選項傳給 JSON.parse，json 3.0 起只收 keyword，
-  解密 session cookie 時丟出 ArgumentError，帶 cookie 的請求一律回 500。
-  Rails 發布支援 json 3 的版本後拿掉這行；拿掉前先確認帶 session cookie 的請求回 200
-COMMENT
 
 gem_group :development, :test do
   gem "rspec-rails"
@@ -81,7 +89,7 @@ end
 
 # lib/tasks/parallel_tests.rake 依賴 gem 的 parallel:create / parallel:load_schema 這些 task 名稱，鎖大版本
 gem_group :test do
-  gem "parallel_tests", "~> 4.10"
+  gem "parallel_tests", "~> 5.9"
 end
 
 # ----------------------------------------------------------------------------
@@ -90,9 +98,9 @@ end
 environment <<~RUBY
   config.time_zone = "Taipei"
 
-  config.i18n.available_locales = [:tw, :"zh-TW", :en]
+  config.i18n.available_locales = [ :tw, :"zh-TW", :en ]
   config.i18n.default_locale = :tw
-  config.i18n.fallbacks = [:"zh-TW", :en]
+  config.i18n.fallbacks = [ :"zh-TW", :en ]
 
   config.generators do |g|
     g.helper false
@@ -112,9 +120,9 @@ create_file "app/components/application_component.rb", <<~RUBY
 RUBY
 
 # production.rb 預設的 fallbacks = true 會蓋掉上面的設定，改成一致的 fallback 鏈
-gsub_file "config/environments/production.rb",
+gsub_file! "config/environments/production.rb",
   "config.i18n.fallbacks = true",
-  %(config.i18n.fallbacks = [:"zh-TW", :en])
+  %(config.i18n.fallbacks = [ :"zh-TW", :en ])
 
 # development 與 test 缺翻譯直接 raise（Rails 產生時是註解掉的）：自訂了 tw locale，缺的 key 要當場看得到
 %w[development test].each do |env|
@@ -234,9 +242,11 @@ YAML
 create_file ".pre-commit-config.yaml", <<~YAML
   repos:
     - repo: https://github.com/pre-commit/pre-commit-hooks
-      rev: v5.0.0
+      rev: v6.0.0
       hooks:
         - id: trailing-whitespace
+        # 只接受單一 YAML document：package.json 鎖了 pnpm 版本時 pnpm-lock.yaml 會變成兩個 document，
+        # GitHub 的 dependency graph 讀不到那種格式，Dependabot 就不會發前端套件的安全警示
         - id: check-yaml
         - id: check-added-large-files
 
@@ -271,6 +281,13 @@ create_file ".pre-commit-config.yaml", <<~YAML
           language: system
           files: Gemfile\\.lock$
           pass_filenames: false
+
+        - id: pnpm-audit
+          name: pnpm Audit (GHSA Check)
+          entry: pnpm audit
+          language: system
+          files: pnpm-lock\\.yaml$
+          pass_filenames: false
 YAML
 
 # ----------------------------------------------------------------------------
@@ -291,7 +308,10 @@ create_file "config/ci.rb", <<~RUBY, force: true
 
     step "Style: Ruby", "bin/rubocop"
 
-    step "Security: Gem audit", "bin/bundler-audit"
+    # 兩個 audit 都查最新的漏洞資料：bundler-audit 不加 --update 會沿用本機舊的 advisory 資料庫，
+    # pnpm audit 每次都直接查 npm registry
+    step "Security: Gem audit", "bin/bundler-audit check --update"
+    step "Security: JavaScript audit", "pnpm audit"
     step "Security: Brakeman code analysis", "bin/brakeman --quiet --no-pager --exit-on-warn --exit-on-error"
 
     step "Tests: RSpec", "bin/rails parallel:spec"
@@ -301,14 +321,16 @@ RUBY
 
 # ----------------------------------------------------------------------------
 # Dockerfile：--skip-javascript 產生的版本沒有 Node，assets:precompile 觸發的
-# yarn build 會失敗。build stage 從 node 官方映像檔取得 Node，編譯完就丟掉
+# pnpm build 會失敗。build stage 從 node 官方映像檔取得 Node 與 npm，再用 npm 裝 pnpm，編譯完就丟掉
+# （Node 26 起的官方映像檔不再內建 Yarn 與 corepack，套件管理工具一律自己裝）
 # ----------------------------------------------------------------------------
 node_version = IO.popen(["node", "--version"], &:read).strip.delete_prefix("v")
 unless node_version.match?(/\A\d+\.\d+\.\d+\z/)
   abort "template 前置檢查失敗：無法解析 node --version 的輸出（#{node_version}）"
 end
 
-insert_into_file! "Dockerfile", "ARG NODE_VERSION=#{node_version}\n", after: /^ARG RUBY_VERSION=.*\n/
+insert_into_file! "Dockerfile", "ARG NODE_VERSION=#{node_version}\nARG PNPM_VERSION=#{pnpm_version}\n",
+  after: /^ARG RUBY_VERSION=.*\n/
 
 insert_into_file! "Dockerfile", <<~DOCKERFILE, before: "# Throw-away build stage to reduce size of final image\n"
   # Node 只在 build stage 用來編譯 Vite 資產，最終映像檔不含 Node
@@ -318,16 +340,21 @@ DOCKERFILE
 
 insert_into_file! "Dockerfile", <<~DOCKERFILE, after: "FROM base AS build\n"
 
-  # node 映像檔的 yarn 放在 /opt/yarn-v*，/usr/local/bin/yarn 是指向它的 symlink
+  # node 映像檔的 node 與 npm 都裝在 /usr/local
   COPY --from=node /usr/local /usr/local
-  COPY --from=node /opt /opt
 DOCKERFILE
 
 insert_into_file! "Dockerfile", <<~DOCKERFILE, after: "bundle exec bootsnap precompile -j 1 --gemfile\n"
 
-  # 前端套件獨立一層：只有 package.json 或 yarn.lock 變動時才重裝
-  COPY package.json yarn.lock ./
-  RUN yarn install --frozen-lockfile
+  # pnpm 版本取自產生專案時的本機 pnpm，不寫在 package.json（原因見 AGENTS.md）。
+  # 先裝 pnpm 再複製 package.json，pnpm 這一層不會因為前端套件變動而重做
+  ARG PNPM_VERSION
+  RUN npm install -g pnpm@${PNPM_VERSION}
+
+  # 前端套件獨立一層：只有 package.json、pnpm-lock.yaml 或 pnpm-workspace.yaml 變動時才重裝。
+  # pnpm-workspace.yaml 一起複製，build 時套用的供應鏈政策才會跟本機相同
+  COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+  RUN pnpm install --frozen-lockfile
 DOCKERFILE
 
 insert_into_file! "Dockerfile", "RUN rm -rf node_modules\n",
@@ -343,7 +370,7 @@ create_file "AGENTS.md", <<~MARKDOWN
   ## 技術棧
 
   - Rails 8.1、PostgreSQL
-  - 前端：Vite + Tailwind CSS v4、Turbo + Alpine.js（沒有 Stimulus）
+  - 前端：Vite + Tailwind CSS v4、Turbo + Alpine.js（沒有 Stimulus），套件用 pnpm 管理
   - View：ViewComponent；分頁：pagy
   - 測試：RSpec + FactoryBot（沒有 minitest）
 
@@ -353,8 +380,8 @@ create_file "AGENTS.md", <<~MARKDOWN
   - `bin/dev`：啟動 Rails server 與 Vite dev server
   - `bundle exec rspec <spec path[:line]>`：用單一 process 跑指定的 spec
   - `bin/rails parallel:spec`：平行跑整套測試
-  - `bin/ci`：完整檢查（RuboCop、bundler-audit、Brakeman、平行 RSpec、seeds）
-  - `bin/rubocop`：style 檢查；`bin/brakeman`：安全掃描
+  - `bin/ci`：完整檢查（RuboCop、bundler-audit、pnpm audit、Brakeman、平行 RSpec、seeds）
+  - `bin/rubocop`：style 檢查；`bin/brakeman`：安全掃描；`pnpm audit`：前端套件的已知漏洞
 
   ## 慣例
 
@@ -366,7 +393,9 @@ create_file "AGENTS.md", <<~MARKDOWN
   - pre-commit 只檢查這次要 commit 的檔案；RuboCop 自動修正改到檔案時，該次 commit 會失敗，重新 `git add` 再 commit 即可
   - model 的 schema 註解由 annotaterb 維護，跑完 migration 會自動更新
   - test 環境的 Bullet 發現 N+1 查詢會讓 request spec 與 system spec 失敗；development 只寫進 `log/bullet.log`
-  - Gemfile 暫時限制 `json` 小於 3：Rails 8.1.3.1 與 json 3 不相容，原因與移除條件寫在 Gemfile 的註解
+  - 前端套件一律用 pnpm（`pnpm add`），不要用 npm 或 yarn。`pnpm-workspace.yaml` 規定只裝發布滿 1 天的版本、依賴套件的 install script 預設不執行、發布可信度比之前版本低的版本拒裝（trustPolicy）。套件真的需要 install script 時，在同一個檔案的 `allowBuilds` 放行；確認 trust downgrade 是誤判時，在 `trustPolicyExclude` 列出「套件@版本」，不要把 trustPolicy 整個關掉
+  - 不要在 `package.json` 加 `packageManager` 或 `devEngines` 鎖 pnpm 版本：加了之後 `pnpm-lock.yaml` 會變成兩個 YAML document，GitHub 的 dependency graph 讀不到，Dependabot 就不會發前端套件的安全警示（pre-commit 的 check-yaml 會擋下這種 lockfile）
+  - Tailwind 只掃 `app/frontend/stylesheets/application.css` 裡 `@source` 列出的目錄；在其他目錄寫 Tailwind class，要在那裡加一行 `@source`
 MARKDOWN
 
 create_file "CLAUDE.md", "@AGENTS.md\n"
@@ -377,7 +406,9 @@ create_file "CLAUDE.md", "@AGENTS.md\n"
 # ----------------------------------------------------------------------------
 after_bundle do
   # -- Vite（純 Vite backend integration，不靠 vite_rails gem）-----------------
-  # 自己建 package.json + 裝 local vite；前端一律走 yarn，不碰 bundle exec vite
+  # 自己建 package.json + 裝 local vite；前端一律走 pnpm，不碰 bundle exec vite。
+  # 不寫 packageManager／devEngines 鎖 pnpm 版本：寫了 pnpm-lock.yaml 會變成兩個 YAML document，
+  # GitHub 的 dependency graph 讀不到，Dependabot 就不會發前端套件的安全警示
   create_file "package.json", <<~JSON, force: true
     {
       "name": "#{app_name}",
@@ -390,13 +421,33 @@ after_bundle do
     }
   JSON
 
-  run "yarn add @hotwired/turbo-rails alpinejs alpine-turbo-drive-adapter"
-  run "yarn add -D vite @tailwindcss/vite tailwindcss vite-plugin-full-reload"
+  # 要在 pnpm add 之前建立，安裝時就套用這份政策
+  create_file "pnpm-workspace.yaml", <<~YAML
+    # 供應鏈政策。前三項是 pnpm 11 起的預設值，寫出來讓政策不隨 pnpm 版本變動；trustPolicy 預設關閉，這裡另外打開
 
-  # web 固定 3000；vite 用 yarn dev（走專案 node_modules 的 local vite，避開全域 vite）
+    # 只裝發布滿 1440 分鐘（1 天）的版本。明確設定時，範圍內找不到夠舊的版本會直接失敗，不會退回去裝更新的版本；
+    # 急需的修正版用 pnpm audit --fix，會把修正版加進 minimumReleaseAgeExclude
+    minimumReleaseAge: 1440
+
+    # 依賴套件的 install script 預設不執行，沒在 allowBuilds 放行的套件會讓安裝失敗
+    strictDepBuilds: true
+
+    # 間接依賴不能來自 git repository 或 tarball 網址
+    blockExoticSubdeps: true
+
+    # 某個版本的發布可信度比更早發布的版本低（例如之前都由 trusted publisher 發布或附 provenance，這一版卻沒有），
+    # 就當成帳號可能被盜而拒裝，錯誤訊息是 High-risk trust downgrade。確認是誤判時，在 trustPolicyExclude 列出「套件@版本」
+    trustPolicy: no-downgrade
+  YAML
+
+  # 鎖大版本：vite.config.ts、application.css 與 entrypoint 的寫法依賴這幾個大版本的 API
+  run "pnpm add @hotwired/turbo-rails@^8 alpinejs@^3 alpine-turbo-drive-adapter@^2"
+  run "pnpm add -D vite@^8 @tailwindcss/vite@^4 tailwindcss@^4 vite-plugin-full-reload@^1"
+
+  # web 固定 3000；vite 用 pnpm dev（走專案 node_modules 的 local vite，避開全域 vite）
   create_file "Procfile.dev", <<~PROCFILE, force: true
     web: bin/rails server -p 3000
-    vite: yarn dev
+    vite: pnpm dev
   PROCFILE
 
   # Vite 官方 backend integration：產 manifest、指定 entry、設 dev server 的 origin/CORS
@@ -417,7 +468,7 @@ after_bundle do
         manifest: true,
         outDir: "public/vite",
         emptyOutDir: true,
-        rollupOptions: { input: "app/frontend/entrypoints/application.js" },
+        rolldownOptions: { input: "app/frontend/entrypoints/application.js" },
       },
       server: {
         // localhost 與 127.0.0.1 都要放行：只放一個的話，用另一個網址開發時 module script
@@ -440,13 +491,18 @@ after_bundle do
     Alpine.start()
   JS
 
-  # Tailwind v4：vite root 在 app/frontend，掃不到 Rails 的 views/components，要顯式 @source
+  # Tailwind v4：關掉自動偵測，掃描範圍只看 @source（原因寫在產生出來的 CSS 註解）
   create_file "app/frontend/stylesheets/application.css", <<~CSS
-    @import "tailwindcss";
+    /* source(none) 關掉自動偵測，只掃下面 @source 列出的目錄。自動偵測靠 .gitignore 排除檔案，
+       但 Docker build 時沒有 .gitignore（.dockerignore 把它排除了），會連 tmp/ 裡 bootsnap 的編譯快取一起掃，
+       正式環境的 CSS 就多出本機沒有的 class。在其他目錄寫 Tailwind class 時，在這裡加一行 @source */
+    @import "tailwindcss" source(none);
 
     @source "../../views";
     @source "../../components";
+    @source "../../helpers";
     @source "../../frontend";
+    @source "../../../spec/components/previews"; /* ViewComponent preview 自己的 markup */
 
     /* Alpine 接手前先藏住 x-cloak 的元素（Alpine 官方寫法）。不放進 @layer：一般的 Tailwind utilities 蓋不過它 */
     [x-cloak] { display: none !important; }
@@ -509,11 +565,11 @@ after_bundle do
             # 先放一條 <link>，dev server 看到 Accept: text/css 會直接回 CSS
             stylesheet_link("\#{DEV_SERVER}\#{BASE}/\#{STYLESHEET}"),
             module_script("\#{DEV_SERVER}\#{BASE}/@vite/client"),
-            module_script("\#{DEV_SERVER}\#{BASE}/\#{entry}"),
+            module_script("\#{DEV_SERVER}\#{BASE}/\#{entry}")
           ])
         else
           chunk = vite_manifest.fetch(entry)
-          safe_join(vite_css_tags(entry) + [module_script("\#{BASE}/\#{chunk["file"]}")])
+          safe_join(vite_css_tags(entry) + [ module_script("\#{BASE}/\#{chunk["file"]}") ])
         end
       end
 
@@ -572,12 +628,12 @@ after_bundle do
     namespace :vite do
       desc "Build frontend assets with Vite"
       task :build do
-        sh "yarn build"
+        sh "pnpm build"
       end
     end
 
     if Rake::Task.task_defined?("assets:precompile")
-      Rake::Task["assets:precompile"].enhance(["vite:build"])
+      Rake::Task["assets:precompile"].enhance([ "vite:build" ])
     end
   RUBY
 
@@ -610,7 +666,7 @@ after_bundle do
 
         manifest = Rails.root.join("public/vite/.vite/manifest.json")
         running_system = RSpec.configuration.files_to_run.any? { |f| f.include?("/system/") }
-        system("yarn build", exception: true) if running_system || !manifest.exist?
+        system("pnpm build", exception: true) if running_system || !manifest.exist?
       end
     end
   RUBY
@@ -705,7 +761,7 @@ after_bundle do
       desc "平行執行整套測試"
       task :spec do
         # worker 各自 build 會互相覆寫 public/vite/，在啟動 worker 之前做一次（worker 那一側見 spec/support/vite.rb）
-        sh "yarn build"
+        sh "pnpm build"
         sh "bundle exec parallel_rspec spec -n \#{worker_count}"
       end
     end
@@ -877,10 +933,10 @@ after_bundle do
   remove_dir "test"
 
   # -- bin/setup：前端套件、git hooks、平行測試資料庫 ------------------------------
-  # --skip-javascript 讓 Rails 產生的 bin/setup 沒有 yarn install，clone 下來跑完 bin/setup 仍然起不了 bin/dev
+  # --skip-javascript 讓 Rails 產生的 bin/setup 沒有安裝前端套件的步驟，clone 下來跑完 bin/setup 仍然起不了 bin/dev
   insert_into_file! "bin/setup", <<~RUBY.indent(2), after: %(system("bundle check") || system!("bundle install")\n)
 
-    system! "yarn install"
+    system! "pnpm install"
 
     puts "\\n== Installing git hooks =="
     pre_commit_available = system("command -v pre-commit > /dev/null 2>&1")
@@ -911,7 +967,7 @@ after_bundle do
   say "  cd #{app_name}"
   say "  bin/dev                   # 啟動開發環境（rails server + vite dev server，含 HMR）"
   say "  bin/rails parallel:spec   # 平行跑整套測試（先 build 一次 vite）"
-  say "  bin/ci                    # 完整檢查：RuboCop、bundler-audit、Brakeman、平行 RSpec、seeds"
+  say "  bin/ci                    # 完整檢查：RuboCop、bundler-audit、pnpm audit、Brakeman、平行 RSpec、seeds"
   say "  git add . && git commit   # git 自己來（有裝 pre-commit 的話，hooks 已由 bin/setup 裝好）"
 end
 
