@@ -184,11 +184,12 @@ RUBY
 # database.yml：本機 PG 走 TCP（Docker），ENV 可覆寫
 # ----------------------------------------------------------------------------
 if options[:database] == "postgresql"
+  # 用 JSON 字串保留 #、冒號和純數字帳密，避免被 YAML 當成註解、結構或數值。
   db_overrides = <<-YAML
-  host: <%= ENV.fetch("DB_HOST", "localhost") %>
+  host: <%= ENV.fetch("DB_HOST", "localhost").to_json %>
   port: <%= ENV.fetch("DB_PORT", 5432) %>
-  username: <%= ENV.fetch("DB_USERNAME", "postgres") %>
-  password: <%= ENV.fetch("DB_PASSWORD", "postgres") %>
+  username: <%= ENV.fetch("DB_USERNAME", "postgres").to_json %>
+  password: <%= ENV.fetch("DB_PASSWORD", "postgres").to_json %>
   YAML
 
   # force: true — Thor 會因 development 段已插入相同內容而跳過 test 段的插入
